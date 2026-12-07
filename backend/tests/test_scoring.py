@@ -291,12 +291,110 @@ def test_ttfb_and_noindex_exclusion_and_single_page_outlinks_edge_cases():
     assert r_all_noindex["technical_seo"]["noindex_excluded"] == 0
 
 
-def test_category_scores_average_over_urls():
+def test_category_scores_use_concave_reach_curve():
     pages = site(10, {0: {"H1": {"Missing": True}}, 1: {"H1": {"Missing": True}}})
     for p in pages:
         p["audit_data"].setdefault("H1", {"Missing": False})
     r = compute_scores(pages)
-    assert r["categories"]["On-page"]["score"] == 95  # 2 of 10 URLs lose 25 points: (8 x 100 + 2 x 75) / 10
+    # 2 of 10 URLs fail H1: Missing (Issue Medium, P=25): 25 * (0.40 + 0.60 * sqrt(0.2)) = 16.71 -> 83
+    assert r["categories"]["On-page"]["score"] == 83
+
+
+def test_clean_site_with_zero_failures_scores_100():
+    pages = site(50)
+    r = compute_scores(pages)
+    assert r["site_health"]["score"] == 100
+    assert r["technical_seo"]["score"] == 100
+    for cat in r["categories"].values():
+        if cat["score"] is not None:
+            assert cat["score"] == 100
+
+
+def test_three_4xx_out_of_1000_pages_does_not_dilute_indexability_to_100():
+    pages = site(1000)
+    for i in range(3):
+        pages[i]["status_code"] = 404
+    r = compute_scores(pages)
+    idx = r["categories"]["Indexability"]
+    assert idx["checks_failed"] == 1
+    assert idx["score"] < 100
+    assert idx["score"] == 83  # 40 * (0.40 + 0.60 * sqrt(0.003)) = 17.31 -> 83
+
+
+def test_large_crawl_with_widespread_warnings_and_opportunities_scores_realistically():
+    # 500 pages with widespread warnings/opportunities across On-page, Content, and Security
+    pages = site(500)
+    for i, p in enumerate(pages):
+        p["audit_data"].update({
+            "Images": {"Missing Size Attributes": i < 480, "Missing Alt Attribute": i < 120},
+            "H2": {"Missing": i < 160},
+            "Meta_Description": {"Over 155 Characters": i < 180},
+            "Content": {"Low Content Pages": i < 100, "Readability Difficult": i < 350},
+            "Security": {"Missing HSTS Header": True},
+        })
+    r = compute_scores(pages)
+    assert r["categories"]["On-page"]["score"] < 90
+    assert r["categories"]["Content"]["score"] < 95
+    assert r["categories"]["Security"]["score"] == 95
+    assert r["technical_seo"]["score"] < 95
+    # Verify <100 cap even for a single low-priority opportunity on 1 of 1000 pages
+    tiny = site(1000)
+    tiny[0]["audit_data"]["Images"] = {"Missing Size Attributes": True}
+    r_tiny = compute_scores(tiny)
+    assert r_tiny["categories"]["On-page"]["score"] <= 99
+    assert r_tiny["technical_seo"]["score"] <= 99
+
+
+def test_single_page_broken_site_scores_strictly():
+    p = page(
+        1,
+        H1={"Missing": False},
+        Validation={"Premature <head> Closure": True, "HTML Over 500KB": True, "DOM Over 1,400 Elements": True},
+        Security={"HTTP URLs": False, "Missing HSTS Header": True},
+    )
+    p["audit_data"]["PageSpeed"] = {
+        "mobile": {"field_data": {"available": True, "lcp_p75_ms": 3800, "inp_p75_ms": 450, "cls_p75": 0.25}}
+    }
+    robots = {
+        "id": "robots_malformed_user_agent",
+        "label": "robots.txt has malformed User-agent lines",
+        "type": "Issue",
+        "priority": "High",
+        "source": "robots.txt",
+        "detail": "x",
+    }
+    r = compute_scores([p], mode="page", site_facts={"site_issues": [robots]})
+    assert r["categories"]["Indexability"]["score"] == 60
+    assert r["categories"]["Technical"]["score"] == 5  # 40 (CWV) + 40 (Premature head) + 10 (HTML>500KB) + 5 (DOM>1400)
+    assert 40 <= r["technical_seo"]["score"] <= 65
+    assert r["site_health"]["score"] == 22  # 3 High errors compounding: 100 -> 60 -> 36 -> 22
+
+
+def test_all_failing_site_floors_at_zero_and_empty_site_is_safe():
+    bad = site(12, {
+        i: {
+            "Page_Titles": {"Missing": True, "Multiple": True, "Outside <head>": True},
+            "H1": {"Missing": True, "Multiple": True},
+            "Images": {"Broken Images": True, "Missing Alt Attribute": True},
+            "Validation": {
+                "Premature <head> Closure": True,
+                "HTML Document Over 2MB": True,
+                "HTML Over 500KB": True,
+                "Missing <head> Tag": True,
+            },
+        }
+        for i in range(12)
+    })
+    r = compute_scores(bad)
+    assert r["site_health"]["score"] == 0
+    assert r["categories"]["On-page"]["score"] == 0
+    assert r["categories"]["Technical"]["score"] == 0
+    assert r["technical_seo"]["score"] >= 0
+
+    # Empty / all-blocked pages should not divide by zero
+    empty = compute_scores([])
+    assert empty["site_health"]["score"] is None
+    assert empty["technical_seo"]["score"] is None
 
 
 def test_page_health_compounds_errors_and_counts_site_wide_ones():

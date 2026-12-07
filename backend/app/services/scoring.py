@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 from app.services.fetch_outcome import is_uncounted
 
-SCORING_VERSION = "2026.12-4"
+SCORING_VERSION = "2026.12-5"
 BANDS = [(91, "Excellent"), (71, "Good"), (31, "Fair"), (0, "Weak")]  # Ahrefs Health Score bands
 MIN_URLS_FOR_SCORE = 10        # fewer crawled URLs: no site score (our threshold; no vendor publishes one)
 PROVISIONAL_BELOW = 30         # 10-29 URLs: the score is shown as provisional
@@ -494,7 +494,7 @@ def compute_scores(pages: List[dict], mode: str = "site", integration_data: Opti
     cls_of = {r.id: effective_class(r, conditions) for r in RULES}
     err_of = {rid: is_error(*c) and counts_toward_health(by_id[rid]) for rid, c in cls_of.items()}
 
-    per_rule = {r.id: {"failing": [], "evaluated": 0} for r in active_rules}
+    per_rule = {r.id: {"failing": [], "evaluated": 0, "evaluated_ids": set()} for r in active_rules}
     url_errors: Dict[Any, List[str]] = {}
     page_checks: Dict[str, Dict[str, int]] = {}
     for page in internal:
@@ -506,6 +506,7 @@ def compute_scores(pages: List[dict], mode: str = "site", integration_data: Opti
             if result is None:
                 continue
             per_rule[rule.id]["evaluated"] += 1
+            per_rule[rule.id]["evaluated_ids"].add(pid)
             if not result:
                 continue
             per_rule[rule.id]["failing"].append(pid)
@@ -667,35 +668,52 @@ def compute_scores(pages: List[dict], mode: str = "site", integration_data: Opti
     noindex_excluded = len(internal) - len(indexable_internal) if indexable_internal else 0
 
     def category_score(group: str, cats) -> Dict[str, Any]:
-        """Technical SEO category score: each URL starts at 100 and loses PRIORITY_PENALTY points per failing check
-        in the category (passing checks add nothing); the category score is the average over the URLs it evaluated.
-        Intentional noindex pages are excluded from On-page and Content averages when indexable pages exist.
-        Site-wide issues mapped to the category count against every URL."""
+        """Technical SEO category score: starts at 100 and deducts per failing check using a rule-presence floor
+        (40%) plus a concave sqrt(failing_ratio) reach curve (60%) so large crawls do not dilute errors to 100.
+        Intentional noindex pages are excluded from On-page and Content when indexable pages exist.
+        Site-wide issues mapped to the category deduct their full penalty (ratio = 1.0)."""
         rules = [r for r in active_rules if r.category in cats and per_rule[r.id]["evaluated"] and counts_toward_health(r)]
         failing_sets = {r.id: set(per_rule[r.id]["failing"]) for r in rules}
-        site_cost = sum(PRIORITY_PENALTY.get((i.get("type"), i.get("priority")), 0)
-                        for i in site_issues if SITE_ISSUE_CATEGORY.get(i.get("source")) == group)
-        pool = indexable_internal if (group in NOINDEX_EXCLUDED_CATEGORIES and indexable_internal) else internal
-        url_scores = []
-        for page in pool:
-            pid = page.get("id")
-            if not any(evaluate_rule(r, page) is not None for r in rules):
-                continue
-            lost = site_cost + sum(PRIORITY_PENALTY.get(cls_of[r.id], 0) for r in rules if pid in failing_sets[r.id])
-            url_scores.append(max(0, 100 - lost))
-        if not url_scores and site_cost and pool:
-            url_scores = [max(0, 100 - site_cost)]  # only the site-wide finding speaks for this category
-        cat_score = round(sum(url_scores) / len(url_scores)) if url_scores else None
-        failed = [r for r in rules if failing_sets[r.id]]
-        return {"score": cat_score, "band": _band(cat_score), "urls_evaluated": len(url_scores),
-                "urls_with_errors": len({pid for r in failed if err_of[r.id] for pid in failing_sets[r.id]}),
-                "checks_failed": len(failed) + sum(1 for i in site_issues if SITE_ISSUE_CATEGORY.get(i.get("source")) == group),
+        eval_sets = {r.id: per_rule[r.id]["evaluated_ids"] for r in rules}
+        site_issues_in_group = [i for i in site_issues if SITE_ISSUE_CATEGORY.get(i.get("source")) == group]
+        site_cost = sum(PRIORITY_PENALTY.get((i.get("type"), i.get("priority")), 0) for i in site_issues_in_group)
+        use_indexable = group in NOINDEX_EXCLUDED_CATEGORIES and bool(indexable_internal)
+        pool = indexable_internal if use_indexable else internal
+        pool_ids = {p.get("id") for p in pool}
+        urls_evaluated = sum(1 for p in pool if any(p.get("id") in eval_sets[r.id] for r in rules))
+
+        total_ded = float(site_cost)
+        failed = []
+        for r in rules:
+            eval_cnt = len(eval_sets[r.id] & pool_ids) if use_indexable else per_rule[r.id]["evaluated"]
+            fail_cnt = len(failing_sets[r.id] & pool_ids) if use_indexable else len(failing_sets[r.id])
+            if eval_cnt > 0 and fail_cnt > 0:
+                p_val = PRIORITY_PENALTY.get(cls_of[r.id], 0)
+                ratio = fail_cnt / eval_cnt
+                total_ded += p_val * (0.40 + 0.60 * math.sqrt(ratio))
+                failed.append(r)
+
+        checks_failed = len(failed) + len(site_issues_in_group)
+        if urls_evaluated == 0 and not (site_cost > 0 and pool):
+            cat_score = None
+        else:
+            if urls_evaluated == 0 and site_cost > 0 and pool:
+                urls_evaluated = 1  # only the site-wide finding speaks for this category
+            cat_score = max(0, round(100 - total_ded))
+            if checks_failed > 0 and cat_score >= 100:
+                cat_score = 99
+
+        return {"score": cat_score, "band": _band(cat_score), "urls_evaluated": urls_evaluated,
+                "urls_with_errors": len({pid for r in failed if err_of[r.id] for pid in (failing_sets[r.id] & pool_ids)}),
+                "checks_failed": checks_failed,
                 "checks_evaluated": len(rules)}
 
     categories = {group: category_score(group, cats) for group, cats in CATEGORY_GROUPS.items()}
     scored = {g: c["score"] for g, c in categories.items() if c["score"] is not None}
     total_weight = sum(CATEGORY_WEIGHTS.get(g, 0.1) for g in scored)
     tech_score = round(sum(scored[g] * CATEGORY_WEIGHTS.get(g, 0.1) for g in scored) / total_weight) if (scored and total_weight > 0) else None
+    if tech_score is not None and tech_score >= 100 and any(categories[g]["checks_failed"] > 0 for g in scored):
+        tech_score = 99
     technical_seo = {
         "score": tech_score, "band": _band(tech_score),
         "categories_scored": len(scored),
@@ -703,9 +721,10 @@ def compute_scores(pages: List[dict], mode: str = "site", integration_data: Opti
         "noindex_excluded": noindex_excluded,
         "weights": {g: CATEGORY_WEIGHTS.get(g, 0.1) for g in scored},
         "method": "Weighted average of category scores (Indexability 25%, Technical 25%, On-page 20%, Content 12%, "
-                  "Security 8%, Links 5%, Structured data 5%). In each category a URL starts at 100 and loses points "
-                  "per failing check by type and priority (Issue high 40, Issue medium 25, Warning high 15, "
-                  "Warning medium 10, low issue/warning 5, Opportunity medium 6, Opportunity low 3).",
+                  "Security 8%, Links 5%, Structured data 5%). Each failing check in a category deducts "
+                  "penalty * (0.40 + 0.60 * sqrt(failing_ratio)) from 100 (capped at <= 99 when any check fails), "
+                  "with penalties by type and priority (Issue high 40, Issue medium 25, Warning high 15, "
+                  "Warning medium 10, low issue/warning 5, Opportunity high 10, Opportunity medium 6, Opportunity low 3).",
     }
 
     geo = compute_geo_readiness(internal, site_mode, site_facts.get("ai_crawlers"))
