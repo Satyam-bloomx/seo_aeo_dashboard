@@ -90,7 +90,7 @@ AI_AGENTS = [
 ]
 
 
-async def check_ai_crawler_access(seed_url: str) -> Dict[str, Any]:
+async def check_ai_crawler_access(seed_url: str, *, include_parity: bool = False) -> Dict[str, Any]:
     parsed = urlparse(seed_url)
     home = f"{parsed.scheme}://{parsed.netloc}/"
     try:
@@ -113,15 +113,17 @@ async def check_ai_crawler_access(seed_url: str) -> Dict[str, Any]:
     except (UnsafeURLError, httpx.HTTPError):
         pass
 
-    bot_parity = await probe_bot_parity(home)
+    bot_parity = await probe_bot_parity(home) if include_parity else None
 
     by_purpose = {p: [a for a in agents if a["purpose"] == p] for p in ("training", "search", "user_fetch")}
-    return {
+    out = {
         "status": "ok",
         "agents": agents,
         "search_bots_allowed": all(a["allowed"] for a in by_purpose["search"]),
         "training_bots_blocked": [a["agent"] for a in by_purpose["training"] if not a["allowed"]],
         "llms_txt": llms,
-        "bot_parity": bot_parity,
         "note": "Informational. Blocking AI training is a policy choice; llms.txt is not used by Google Search.",
     }
+    if bot_parity is not None:
+        out["bot_parity"] = bot_parity
+    return out

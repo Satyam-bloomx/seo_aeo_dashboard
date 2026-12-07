@@ -220,9 +220,19 @@ export async function exportMasterAuditToExcel(pages, targetUrl = '', issuesRepo
     return;
   }
 
-  // Loaded on demand: SheetJS is large and only needed when an export is requested.
-  const XLSX = await import('xlsx');
-  const wb = XLSX.utils.book_new();
+  // Loaded on demand: ExcelJS is large and only needed when an export is requested.
+  const ExcelJSModule = await import('exceljs');
+  const ExcelJS = ExcelJSModule.default || ExcelJSModule;
+  const wb = new ExcelJS.Workbook();
+
+  const appendJsonSheet = (name, rows) => {
+    const ws = wb.addWorksheet(name);
+    if (!rows || rows.length === 0) return ws;
+    const headers = Object.keys(rows[0]);
+    ws.columns = headers.map((h) => ({ header: h, key: h, width: Math.min(48, Math.max(14, h.length + 4)) }));
+    rows.forEach((r) => ws.addRow(r));
+    return ws;
+  };
 
   // 1. Sheet 1: Master Site Audit
   const excelFields = getMasterFields(pages, hideEmptyIntegrations);
@@ -238,8 +248,7 @@ export async function exportMasterAuditToExcel(pages, targetUrl = '', issuesRepo
     });
     return row;
   });
-  const wsMaster = XLSX.utils.json_to_sheet(masterData);
-  XLSX.utils.book_append_sheet(wb, wsMaster, 'Master Site Audit');
+  appendJsonSheet('Master Site Audit', masterData);
 
   // 2. Sheet 2: Issues & Diagnostics
   if (issuesReport && issuesReport.length > 0) {
@@ -254,8 +263,7 @@ export async function exportMasterAuditToExcel(pages, targetUrl = '', issuesRepo
       'Impact': i.impact || '',
       'How to Fix': i.fixGuide || ''
     }));
-    const wsIssues = XLSX.utils.json_to_sheet(issuesData);
-    XLSX.utils.book_append_sheet(wb, wsIssues, 'Issues & Remediation');
+    appendJsonSheet('Issues & Remediation', issuesData);
   }
 
   // 3. Sheet 3: Crawl Summary
@@ -277,11 +285,19 @@ export async function exportMasterAuditToExcel(pages, targetUrl = '', issuesRepo
     { 'Metric': '5xx Server Error URLs', 'Value': status5xx },
     { 'Metric': 'Export Date', 'Value': new Date().toLocaleString() }
   ];
-  const wsSummary = XLSX.utils.json_to_sheet(summaryData);
-  XLSX.utils.book_append_sheet(wb, wsSummary, 'Audit Summary');
+  appendJsonSheet('Audit Summary', summaryData);
 
   const domain = getCleanDomain(targetUrl);
-  XLSX.writeFile(wb, `${domain}_technical_site_audit.xlsx`);
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = `${domain}_technical_site_audit.xlsx`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(blobUrl);
 
   toast.success('Technical Audit Exported to Excel (.xlsx)', {
     description: `Exported ${pages.length} URLs, Issues, and Summary across 3 workbooks.`
